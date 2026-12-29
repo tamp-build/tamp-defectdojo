@@ -41,6 +41,139 @@ public class DefectDojoClientTests
         Assert.StartsWith("multipart/form-data", recorded.ContentType);
     }
 
+    private const string EmptySarif = """{ "version": "2.1.0", "runs": [] }""";
+
+    private static readonly DefectDojoImportOptions Named = new() { ProductName = "Shop", EngagementName = "CI" };
+
+    /// <summary>
+    /// A DefectDojo that resolves a reimport's target the way DefectDojo 3.6.300 does: by <c>test</c>, or by
+    /// <c>product_name</c> + <c>engagement_name</c>. It never looks at <c>engagement</c>.
+    /// </summary>
+    private static (DefectDojoClient Client, RecordingHandler Handler) BuildReimportClient(int testId = 100) =>
+        BuildClient(h => h.WhenForm(HttpMethod.Post, "/api/v2/reimport-scan/", form =>
+            form.ContainsKey("test") ? (HttpStatusCode.Created, $$"""{ "test_id": {{form["test"]}} }""")
+            : !form.ContainsKey("product_name") ? (HttpStatusCode.BadRequest, """["product_name parameter missing"]""")
+            : !form.ContainsKey("engagement_name") ? (HttpStatusCode.BadRequest, """["engagement_name parameter missing"]""")
+            : (HttpStatusCode.Created, $$"""{ "test_id": {{testId}} }""")));
+
+    [Fact]
+    public async Task Reimport_Into_Test_Sends_The_Test_Id_And_No_Engagement()
+    {
+        var (client, handler) = BuildReimportClient();
+        using var _ = client;
+
+        var result = await client.ReimportScanIntoTestAsync(DefectDojoScanType.Sarif, testId: 77, EmptySarif);
+
+        Assert.Equal(77, result.TestId);
+        var form = Assert.Single(handler.Recorded).Form;
+        Assert.Equal("77", form["test"]);
+        Assert.Equal(
+            ["active", "auto_create_context", "close_old_findings", "file", "scan_type", "test", "verified"],
+            form.Keys.Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public async Task Reimport_Into_Test_Rejects_An_Id_That_Is_Not_Positive(int testId)
+    {
+        var (client, handler) = BuildReimportClient();
+        using var _ = client;
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.ReimportScanIntoTestAsync(DefectDojoScanType.Sarif, testId, EmptySarif));
+
+        Assert.Empty(handler.Recorded);
+    }
+
+    [Fact]
+    public async Task Reimport_By_Name_Sends_The_Names_And_No_Id()
+    {
+        var (client, handler) = BuildReimportClient();
+        using var _ = client;
+
+        await client.ReimportScanAsync(DefectDojoScanType.Sarif, EmptySarif, Named with { TestTitle = "Tamp SAST", ProductTypeName = "Web" });
+
+        var form = Assert.Single(handler.Recorded).Form;
+        Assert.Equal("Shop", form["product_name"]);
+        Assert.Equal("Web", form["product_type_name"]);
+        Assert.Equal("CI", form["engagement_name"]);
+        Assert.Equal("Tamp SAST", form["test_title"]);
+        Assert.Equal("true", form["auto_create_context"]);
+        Assert.DoesNotContain("engagement", form.Keys);
+        Assert.DoesNotContain("test", form.Keys);
+    }
+
+    [Fact]
+    public async Task Optional_Name_Fields_Are_Absent_When_Not_Set()
+    {
+        var (client, handler) = BuildReimportClient();
+        using var _ = client;
+
+        await client.ReimportScanAsync(DefectDojoScanType.Sarif, EmptySarif, Named with { AutoCreateContext = false });
+
+        Assert.Equal(
+            ["active", "close_old_findings", "engagement_name", "file", "product_name", "scan_type", "verified"],
+            Assert.Single(handler.Recorded).Form.Keys.Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("Shop", null)]
+    [InlineData(null, "CI")]
+    [InlineData("", "CI")]
+    public async Task Reimport_Without_A_Target_Fails_Before_Sending_And_Says_What_To_Pass(string? product, string? engagement)
+    {
+        var (client, handler) = BuildReimportClient();
+        using var _ = client;
+        var options = new DefectDojoImportOptions { ProductName = product, EngagementName = engagement };
+
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() => client.ReimportScanAsync(DefectDojoScanType.Sarif, EmptySarif, options));
+
+        Assert.Contains("ProductName", ex.Message);
+        Assert.Contains("EngagementName", ex.Message);
+        Assert.Contains("ReimportScanIntoTestAsync", ex.Message);
+        Assert.Empty(handler.Recorded);
+    }
+
+    [Fact]
+    public async Task Reimport_By_Name_Rejects_Null_Options()
+    {
+        var (client, _) = BuildReimportClient();
+        using var _2 = client;
+        await Assert.ThrowsAsync<ArgumentNullException>(() => client.ReimportScanAsync(DefectDojoScanType.Sarif, EmptySarif, null!));
+    }
+
+#pragma warning disable CS0618 // the overloads that take an engagement id
+    [Fact]
+    public async Task Old_Reimport_With_Only_An_Engagement_Id_Fails_Before_Sending()
+    {
+        var (client, handler) = BuildReimportClient();
+        using var _ = client;
+
+        var scan = await Assert.ThrowsAsync<ArgumentException>(() => client.ReimportScanAsync(DefectDojoScanType.Sarif, engagementId: 12, EmptySarif));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.ReimportSarifAsync(engagementId: 12, new SarifLog { Runs = [] }));
+
+        Assert.Contains("engagement id", scan.Message);
+        Assert.Empty(handler.Recorded);
+    }
+
+    [Fact]
+    public async Task Old_Reimport_With_Names_Still_Works_And_Does_Not_Send_The_Engagement_Id()
+    {
+        var (client, handler) = BuildReimportClient(testId: 100);
+        using var _ = client;
+
+        var scan = await client.ReimportScanAsync(DefectDojoScanType.Sarif, engagementId: 12, EmptySarif, Named);
+        var sarif = await client.ReimportSarifAsync(engagementId: 12, new SarifLog { Runs = [] }, Named);
+
+        Assert.Equal(100, scan.TestId);
+        Assert.Equal(100, sarif.TestId);
+        Assert.Equal(2, handler.Recorded.Count);
+        Assert.All(handler.Recorded, r => Assert.DoesNotContain("engagement", r.Form.Keys));
+        Assert.All(handler.Recorded, r => Assert.Equal("CI", r.Form["engagement_name"]));
+    }
+#pragma warning restore CS0618
+
     [Fact]
     public async Task ReimportScan_Sends_Post_To_Reimport_Scan_Endpoint()
     {
@@ -48,7 +181,7 @@ public class DefectDojoClientTests
             HttpMethod.Post, "/api/v2/reimport-scan/", HttpStatusCode.Created, """{ "test_id": 100 }"""));
 
         using var _ = client;
-        var result = await client.ReimportScanAsync(DefectDojoScanType.Sarif, engagementId: 12, scanPayload: """{ "version": "2.1.0", "runs": [] }""");
+        var result = await client.ReimportScanAsync(DefectDojoScanType.Sarif, EmptySarif, Named);
 
         Assert.Equal(100, result.TestId);
         Assert.EndsWith("/api/v2/reimport-scan/", handler.Recorded[0].Uri.AbsolutePath);
@@ -103,8 +236,8 @@ public class DefectDojoClientTests
 
         var body = handler.Recorded[0].BodyText!;
         AssertHasFormField(body, "scan_type");
-        AssertHasFormField(body, "engagement");
-        Assert.Contains("314", body);
+        Assert.Equal("314", handler.Recorded[0].Form["engagement"]);
+        Assert.DoesNotContain("test", handler.Recorded[0].Form.Keys);
         AssertHasFormField(body, "active");
         AssertHasFormField(body, "verified");
         AssertHasFormField(body, "close_old_findings");
@@ -223,11 +356,17 @@ public class DefectDojoClientTests
             Runs = [new SarifRun { Tool = new SarifTool { Driver = new SarifToolComponent { Name = "trivy" } } }],
         };
 
-        var result = await client.ReimportSarifAsync(engagementId: 50, log);
+        var result = await client.ReimportSarifAsync(log, Named);
+        var intoTest = await client.ReimportSarifIntoTestAsync(testId: 7, log);
 
         Assert.Equal(7, result.TestId);
         Assert.EndsWith("/api/v2/reimport-scan/", handler.Recorded[0].Uri.AbsolutePath);
         Assert.Contains("trivy", handler.Recorded[0].BodyText);
+        Assert.Equal("SARIF", handler.Recorded[0].Form["scan_type"]);
+
+        Assert.Equal(7, intoTest.TestId);
+        Assert.Equal("7", handler.Recorded[1].Form["test"]);
+        Assert.Contains("trivy", handler.Recorded[1].Form["file"]);
     }
 
     [Fact]
@@ -242,7 +381,7 @@ public class DefectDojoClientTests
             HttpMethod.Post, "/api/v2/reimport-scan/", HttpStatusCode.Created, """{ "test_id": 1 }"""));
 
         using var _ = client;
-        await client.ReimportScanAsync(DefectDojoScanType.DependencyTrackFpf, 1, rawFpf);
+        await client.ReimportScanAsync(DefectDojoScanType.DependencyTrackFpf, rawFpf, Named);
 
         var body = handler.Recorded[0].BodyText!;
         Assert.Contains(rawFpf, body);

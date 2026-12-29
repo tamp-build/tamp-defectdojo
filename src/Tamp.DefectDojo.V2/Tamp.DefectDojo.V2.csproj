@@ -8,7 +8,7 @@
 
   <PropertyGroup Label="Package">
     <PackageId>Tamp.DefectDojo.V2</PackageId>
-    <Description>Tamp REST client for DefectDojo (API v2). Push SARIF findings and Dependency-Track FPF exports into a DefectDojo engagement via import-scan / reimport-scan. Reimport reconciles against prior scans so triage notes survive — preferred for every push after the first per engagement.</Description>
+    <Description>Tamp REST client for DefectDojo (API v2). Push SARIF findings and Dependency-Track FPF exports into DefectDojo via import-scan (by engagement id) / reimport-scan (by test id, or by product and engagement name). Reimport reconciles against prior scans so triage notes survive — preferred for every push after the first per engagement.</Description>
     <IsPackable>true</IsPackable>
   </PropertyGroup>
 

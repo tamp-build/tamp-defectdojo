@@ -26,6 +26,28 @@ internal sealed class RecordingHandler : HttpMessageHandler
         return this;
     }
 
+    /// <summary>Answers from the multipart fields of the request, for an endpoint whose answer depends on what was sent.</summary>
+    public RecordingHandler WhenForm(HttpMethod method, string pathContains, Func<IReadOnlyDictionary<string, string>, (HttpStatusCode Status, string Body)> answer)
+    {
+        _routes.Add((
+            req => req.Method == method && (req.RequestUri?.AbsolutePath.Contains(pathContains, StringComparison.Ordinal) ?? false),
+            _ =>
+            {
+                var (status, body) = answer(_recorded[^1].Form);
+                return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+            }));
+        return this;
+    }
+
+    private static async Task<IReadOnlyDictionary<string, string>> ReadFormAsync(HttpContent? content, CancellationToken cancellationToken)
+    {
+        var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (content is not MultipartFormDataContent form) return fields;
+        foreach (var part in form)
+            fields.Add(part.Headers.ContentDisposition!.Name!.Trim('"'), await part.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+        return fields;
+    }
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         var bodyBytes = request.Content is null ? null : await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
@@ -38,7 +60,8 @@ internal sealed class RecordingHandler : HttpMessageHandler
             request.RequestUri!,
             auth,
             request.Content?.Headers.ContentType?.MediaType,
-            bodyText));
+            bodyText,
+            await ReadFormAsync(request.Content, cancellationToken).ConfigureAwait(false)));
 
         foreach (var (match, build) in _routes)
         {
@@ -52,4 +75,4 @@ internal sealed class RecordingHandler : HttpMessageHandler
     }
 }
 
-internal sealed record RecordedRequest(HttpMethod Method, Uri Uri, string? Authorization, string? ContentType, string? BodyText);
+internal sealed record RecordedRequest(HttpMethod Method, Uri Uri, string? Authorization, string? ContentType, string? BodyText, IReadOnlyDictionary<string, string> Form);
